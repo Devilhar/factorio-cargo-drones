@@ -178,6 +178,83 @@ local observers = {
         end
     },
 
+    get_channel_signal = {
+        get = function(player_data)
+            if not player_data.elements.channel_signal_button then
+                return
+            end
+
+            return mh.make_channel_key(mh.get_channel_signal_id(player_data.entity), 0)
+        end,
+        updated = function(player_data, data)
+            if not player_data.elements.channel_signal_button then
+                return
+            end
+
+            local signal_id = mh.get_channel_signal_id(player_data.entity)
+
+            player_data.elements.channel_signal_button.elem_value = signal_id
+            player_data.elements.channel_value_field.enabled = signal_id ~= nil
+        end
+    },
+    get_channel_value = {
+        get = function(player_data)
+            if not player_data.elements.channel_value_field then
+                return
+            end
+
+            return mh.get_channel_value_setting(player_data.entity)
+        end,
+        updated = function(player_data, data)
+            if not player_data.elements.channel_value_field then
+                return
+            end
+
+            -- Don't overwrite what the player is typing if the value is already the same
+            if tonumber(player_data.elements.channel_value_field.text) ~= data then
+                player_data.elements.channel_value_field.text = tostring(data or 0)
+            end
+        end
+    },
+    get_channel_circuit_status = {
+        get = function(player_data)
+            if not player_data.elements.channel_circuit_label then
+                return
+            end
+
+            if mh.is_channel_value_from_circuit(player_data.entity) then
+                return mh.get_channel_value(player_data.entity)
+            end
+
+            return false
+        end,
+        updated = function(player_data, data)
+            if not player_data.elements.channel_circuit_label then
+                return
+            end
+
+            player_data.elements.channel_circuit_label.visible = data ~= false and data ~= nil
+
+            if data then
+                player_data.elements.channel_circuit_label.caption = { "cargo-drone-gui-mooring.channel-circuit-value", tostring(data) }
+            end
+        end
+    },
+    is_channel_circuit = {
+        get = function(player_data)
+            if not player_data.elements.channel_circuit_checkbox then
+                return
+            end
+
+            return mh.is_channel_circuit(player_data.entity)
+        end,
+        updated = function(player_data, data)
+            if player_data.elements.channel_circuit_checkbox and player_data.elements.channel_circuit_checkbox.valid then
+                player_data.elements.channel_circuit_checkbox.state = data
+            end
+        end
+    },
+
     get_request_mode = {
         get = function(player_data)
             if player_data.entity_type ~= entity_types.requester then
@@ -881,6 +958,38 @@ local callbacks = {
         update_gui(player_data)
     end,
 
+    [gui_prefix .. "channel-signal-choose-elem-button"] = function(player_data, event)
+        local signal_id = player_data.elements.channel_signal_button.elem_value
+
+        mh.set_channel(player_data.entity, signal_id, mh.get_channel_value_setting(player_data.entity))
+
+        update_gui(player_data)
+
+        -- Like a radio: after picking the signal, focus jumps to the value
+        if signal_id ~= nil then
+            player_data.elements.channel_value_field.enabled = true
+            player_data.elements.channel_value_field.focus()
+            player_data.elements.channel_value_field.select_all()
+        end
+    end,
+    [gui_prefix .. "channel-value-textfield"] = function(player_data, event)
+        local value = tonumber(player_data.elements.channel_value_field.text)
+        local signal_id = mh.get_channel_signal_id(player_data.entity)
+
+        if value == nil or signal_id == nil then
+            return
+        end
+
+        mh.set_channel(player_data.entity, signal_id, math.floor(value))
+
+        update_gui(player_data)
+    end,
+    [gui_prefix .. "set-channel-checkbox"] = function(player_data, event)
+        mh.set_channel_circuit(player_data.entity, player_data.elements.channel_circuit_checkbox.state)
+
+        update_gui(player_data)
+    end,
+
     [gui_prefix .. "request-mode-drop-down"] = function(player_data, event)
         local index = player_data.elements.request_mode_drop_down.selected_index
 
@@ -1204,6 +1313,69 @@ local function build_gui_mooring(player_data, mooring, mooring_name, parent)
 
     player_data.elements.priority_slider = priority_slider
     player_data.elements.priority_field = priority_field
+
+    ---------- Logistic channel (signal + value) ----------
+    if player_data.entity_type == entity_types.provider or player_data.entity_type == entity_types.requester
+        or player_data.entity_type == entity_types.refueler or player_data.entity_type == entity_types.depot then
+        local channel_flow = mooring_flow.add{
+            type = "flow",
+            direction = "horizontal",
+        }
+
+        channel_flow.style.vertical_align = "center"
+        channel_flow.style.horizontal_spacing = 8
+        channel_flow.style.bottom_margin = 8
+
+        channel_flow.add{
+            type = "label",
+            caption = { "cargo-drone-gui-mooring.channel" },
+            tooltip = { "cargo-drone-gui-mooring.channel-tooltip" },
+        }
+
+        local channel_filler = channel_flow.add{
+            type = "empty-widget",
+        }
+
+        channel_filler.style.horizontally_stretchable = true
+
+        local channel_signal_id = mh.get_channel_signal_id(mooring)
+
+        local channel_signal_button = channel_flow.add{
+            type = "choose-elem-button",
+            name = gui_prefix .. "channel-signal-choose-elem-button",
+            elem_type = "signal",
+            signal = channel_signal_id,
+            tooltip = { "cargo-drone-gui-mooring.channel-tooltip" },
+        }
+
+        local channel_value_field = channel_flow.add{
+            type = "textfield",
+            name = gui_prefix .. "channel-value-textfield",
+            style = "slider_value_textfield",
+            text = tostring(mh.get_channel_value_setting(mooring)),
+            numeric = true,
+            allow_negative = true,
+            tooltip = { "cargo-drone-gui-mooring.channel-value-tooltip" },
+        }
+
+        channel_value_field.style.minimal_width = 80
+        channel_value_field.style.maximal_width = 80
+        channel_value_field.enabled = channel_signal_id ~= nil
+
+        local channel_circuit_label = mooring_flow.add{
+            type = "label",
+            caption = "",
+            tooltip = { "cargo-drone-gui-mooring-control-behavior-modes.set-channel-description" },
+        }
+
+        channel_circuit_label.style.font_color = { 1, 0.75, 0.2 }
+        channel_circuit_label.style.bottom_margin = 8
+        channel_circuit_label.visible = false
+
+        player_data.elements.channel_signal_button = channel_signal_button
+        player_data.elements.channel_value_field = channel_value_field
+        player_data.elements.channel_circuit_label = channel_circuit_label
+    end
 
     ---------- Request mode ----------
     if player_data.entity_type == entity_types.requester then
@@ -1682,6 +1854,30 @@ local function build_gui_circuit(player_data, mooring, mooring_name, parent)
     player_data.elements.priority_circuit_checkbox = priority_circuit_checkbox
     player_data.elements.priority_signal_label = priority_signal_label
     player_data.elements.priority_signal_choose_elem_button = priority_signal_choose_elem_button
+
+    ---------- Channel from circuit ----------
+    if player_data.entity_type == entity_types.provider or player_data.entity_type == entity_types.requester
+        or player_data.entity_type == entity_types.refueler or player_data.entity_type == entity_types.depot then
+        main_frame.add{
+            type = "line",
+        }
+
+        local channel_circuit_checkbox = main_frame.add{
+            type = "checkbox",
+            name = gui_prefix .. "set-channel-checkbox",
+            caption = { "cargo-drone-gui-mooring-control-behavior-modes.set-channel" },
+            tooltip = { "cargo-drone-gui-mooring-control-behavior-modes.set-channel-description" },
+            style = "subheader_caption_checkbox",
+            state = mh.is_channel_circuit(mooring)
+        }
+
+        channel_circuit_checkbox.style.top_margin = 4
+        channel_circuit_checkbox.style.bottom_margin = 4
+        channel_circuit_checkbox.style.left_margin = 12
+        channel_circuit_checkbox.style.right_margin = 12
+
+        player_data.elements.channel_circuit_checkbox = channel_circuit_checkbox
+    end
 
     ---------- Read requests ----------
 

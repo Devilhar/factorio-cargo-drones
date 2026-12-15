@@ -1,3 +1,11 @@
+  Features:
+    - Logistic channels: a channel is a signal plus a value, like a radio frequency (for example signal A with value 3). Set it in the Channel row of the mooring window; the value can also come from the circuit network. Providers and Requesters only pair on exactly the same channel.
+    - Drone channels (route affinity): each drone can have its own channel, set in a Channel row above its Targets panel. A drone with a channel only takes deliveries between a Provider and a Requester on that channel. A delivery that no idle drone can take is skipped, so it does not hold up other channels.
+    - Refueler channels: a drone refuels at Refuelers on its own channel, falls back to Refuelers with no channel, and never uses a Refueler of another channel. An alert is shown when it needs fuel and has nowhere to go.
+    - Depot channels: idle drones park at Depots on their own channel, with the same fallback. When a channel changes, parked drones move to the Depot they belong to, at most once every 5 seconds per drone.
+    - Idle drones with leftover cargo only deliver it to Requesters on the channel the cargo was loaded from.
+    - Remote interface "cargo-drone-channels" (set_drone_channel, get_drone_channel, get_drone_channel_key) for other mods.
+    - Everything is opt-in: moorings, drones, Refuelers and Depots with no channel behave as before, so existing saves are not affected.
 ---------------------------------------------------------------------------------------------------
 Version: 1.18.3
 Date: 12. 11. 2026

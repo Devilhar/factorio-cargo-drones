@@ -11,6 +11,7 @@ local setting_names = {
     drone_id_circuit                = "drone_id_circuit",
     drone_id_circuit_signal_id      = "drone_id_circuit_signal_id",
     request_mode                    = "request_mode",
+    channel_circuit                 = "channel_circuit",
 }
 local settings_filter_name = {
     [setting_names.depot]                       = "signal-L",
@@ -18,6 +19,8 @@ local settings_filter_name = {
     [setting_names.drone_id_circuit]            = "signal-O",
     [setting_names.drone_id_circuit_signal_id]  = "signal-I",
     [setting_names.request_mode]                = "signal-J",
+    -- Q is free in section 1: target_helper uses A-H and this table uses I, J, L, M and O.
+    [setting_names.channel_circuit]             = "signal-Q",
 }
 
 local section_index = {
@@ -25,7 +28,11 @@ local section_index = {
     inventory_targets               = 7,
     output_requests                 = 8,
     drone_id_output                 = 9,
+    -- Logistic channel: a single slot holding the chosen signal and the value (like radio mods)
+    channel                         = 10,
 }
+
+local section_count = 10
 
 local mooring_types = {
 	provider = 1,
@@ -309,14 +316,14 @@ local function create_proxy_containers(mooring)
 end
 
 local function resize_and_activate_sections(control_behavior)
-    while control_behavior.sections_count < 9 do
+    while control_behavior.sections_count < section_count do
         control_behavior.add_section()
     end
-    while control_behavior.sections_count > 9 do
-        control_behavior.remove_section(10)
+    while control_behavior.sections_count > section_count do
+        control_behavior.remove_section(section_count + 1)
     end
 
-    for i = 7, 9 do
+    for i = 7, section_count do
         local section = control_behavior.get_section(i)
 
         section.active = false
@@ -577,6 +584,160 @@ function mooring_helper.get_request_mode(mooring)
 end
 function mooring_helper.set_request_mode(mooring, request_mode)
     set_request_mode(mooring, request_mode)
+end
+
+---------- Logistic channel (signal + value) ----------
+-- A channel is the pair (signal, value), like in radio mods: e.g. [virtual-signal=signal-A] 3.
+-- With no signal chosen the mooring is on the "no channel" channel, the same as always, so
+-- existing saves don't change. Providers and requesters only pair on the same channel.
+
+local no_channel_key = ""
+
+-- Depots use the same channel functions; their combinator has 6 sections,
+-- so their channel goes in section 7 instead of section 10 like moorings.
+local depot_entity_name = "cargo-drone-depot-constant-combinator"
+local depot_channel_section_index = 7
+
+local function get_channel_section_index(entity)
+    if entity.name == depot_entity_name or (entity.name == "entity-ghost" and entity.ghost_name == depot_entity_name) then
+        return depot_channel_section_index
+    end
+
+    return section_index.channel
+end
+
+local function get_channel_section(mooring, create)
+    local cb = mooring.get_control_behavior()
+
+    if not cb then
+        return nil
+    end
+
+    local channel_index = get_channel_section_index(mooring)
+
+    -- Moorings built before this change have 9 sections (and depots 6); the section is added when the channel is set
+    if cb.sections_count < channel_index then
+        if not create then
+            return nil
+        end
+
+        while cb.sections_count < channel_index do
+            cb.add_section()
+        end
+    end
+
+    local section = cb.get_section(channel_index)
+
+    if create then
+        section.active = false
+        section.group = ""
+    end
+
+    return section
+end
+
+function mooring_helper.get_channel_signal_id(mooring)
+    local section = get_channel_section(mooring, false)
+
+    if not section then
+        return nil
+    end
+
+    local signal_id = fh.get_signal_id_value(section)
+
+    return signal_id
+end
+function mooring_helper.get_channel_value_setting(mooring)
+    local section = get_channel_section(mooring, false)
+
+    if not section then
+        return 0
+    end
+
+    local _, value = fh.get_signal_id_value(section)
+
+    return value or 0
+end
+function mooring_helper.set_channel(mooring, signal_id, value)
+    local section = get_channel_section(mooring, true)
+
+    if not section then
+        return
+    end
+
+    fh.set_signal_id_value(section, signal_id, value or 0)
+end
+
+function mooring_helper.is_channel_circuit(mooring)
+    return get_settings_value(mooring, setting_names.channel_circuit) ~= nil
+end
+function mooring_helper.set_channel_circuit(mooring, flag)
+    if flag then
+        set_settings_value(mooring, setting_names.channel_circuit, 0)
+    else
+        set_settings_value(mooring, setting_names.channel_circuit, nil)
+    end
+end
+
+-- Effective value: if the circuit option is on and the channel signal arrives on the wires (not 0),
+-- the circuit wins; otherwise the value written in the window is used. The field is always editable.
+function mooring_helper.get_channel_value(mooring)
+    local signal_id = mooring_helper.get_channel_signal_id(mooring)
+
+    if not signal_id then
+        return 0
+    end
+
+    if mooring_helper.is_channel_circuit(mooring) then
+        local circuit_value = mooring.get_signal(signal_id, defines.wire_connector_id.circuit_red, defines.wire_connector_id.circuit_green)
+
+        if circuit_value ~= 0 then
+            return circuit_value
+        end
+    end
+
+    return mooring_helper.get_channel_value_setting(mooring)
+end
+-- true if the circuit is setting the value right now
+function mooring_helper.is_channel_value_from_circuit(mooring)
+    local signal_id = mooring_helper.get_channel_signal_id(mooring)
+
+    if not signal_id or not mooring_helper.is_channel_circuit(mooring) then
+        return false
+    end
+
+    return mooring.get_signal(signal_id, defines.wire_connector_id.circuit_red, defines.wire_connector_id.circuit_green) ~= 0
+end
+
+-- Comparable channel key; "" = no channel
+function mooring_helper.get_channel_key(mooring)
+    local signal_id = mooring_helper.get_channel_signal_id(mooring)
+
+    return mooring_helper.make_channel_key(signal_id, mooring_helper.get_channel_value(mooring))
+end
+function mooring_helper.make_channel_key(signal_id, value)
+    if not signal_id or not signal_id.name then
+        return no_channel_key
+    end
+
+    return (signal_id.type or "item") .. "/" .. signal_id.name .. "/" .. (signal_id.quality or "normal") .. "=" .. tostring(value or 0)
+end
+function mooring_helper.channels_match(key_a, key_b)
+    return (key_a or no_channel_key) == (key_b or no_channel_key)
+end
+-- Rich text for the GUI or the map, e.g. "[virtual-signal=signal-A] 3"
+function mooring_helper.describe_channel(signal_id, value)
+    if not signal_id or not signal_id.name then
+        return ""
+    end
+
+    local rich_type = signal_id.type or "item"
+
+    if rich_type == "virtual" then
+        rich_type = "virtual-signal"
+    end
+
+    return "[" .. rich_type .. "=" .. signal_id.name .. "] " .. tostring(value or 0)
 end
 
 return mooring_helper
