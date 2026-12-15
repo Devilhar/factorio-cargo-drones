@@ -7,6 +7,7 @@ local th        = require("target_helper")
 local mh        = require("mooring_helper")
 local dt        = require("drone_tasks")
 local rc        = require("requester_cooldown")
+local dch       = require("drone_channel")
 
 local callback_drone_count_changed = function (_surface_index) end
 
@@ -346,14 +347,15 @@ local function send_alert(drone, name, loc_id)
     end
 end
 
-local function get_closest_valid_refueler(mooring_table, entity)
+-- channel_key: nil = any refueler; otherwise only refuelers with that channel key ("" = no channel)
+local function get_closest_valid_refueler(mooring_table, entity, channel_key)
     local highest_priority = -1
     local closest_entity = nil
     local closest_distance = constants.max_distance
 
     for _, refueler in pairs(mooring_table) do
         if refueler.valid then
-            if not th.is_at_drone_limit(refueler) then
+            if (channel_key == nil or mh.get_channel_key(refueler) == channel_key) and not th.is_at_drone_limit(refueler) then
                 local priority = th.get_priority(refueler)
 
                 if highest_priority <= priority then
@@ -372,6 +374,72 @@ local function get_closest_valid_refueler(mooring_table, entity)
     end
 
     return closest_entity
+end
+
+-- Is there any valid refueler on the surface with this channel key?
+local function has_refueler_with_channel(mooring_table, channel_key)
+    for _, refueler in pairs(mooring_table) do
+        if refueler.valid and mh.get_channel_key(refueler) == channel_key then
+            return true
+        end
+    end
+
+    return false
+end
+
+-- Refueler channels:
+-- 1. A drone refuels at refuelers on its own channel (a drone with no channel, at refuelers with no channel).
+-- 2. If there is no refueler of its channel on the surface, it uses refuelers with no channel.
+-- 3. A drone with no channel uses any refueler when there is none without a channel (it never gets stranded).
+-- 4. A drone with a channel never uses a refueler of another channel; if it has nowhere to go, it raises an alert.
+-- If refuelers of its group exist but are all full, it waits for one to free up, as before.
+-- Refueler group for a drone: the channel key, nil (any) or false (none).
+local function get_refueler_group_key(mooring_table, drone)
+    local drone_key = dch.get_key(drone)
+
+    if has_refueler_with_channel(mooring_table, drone_key) then
+        return drone_key
+    end
+
+    if drone_key ~= "" then
+        if has_refueler_with_channel(mooring_table, "") then
+            return ""
+        end
+
+        return false
+    end
+
+    return nil
+end
+
+local function get_refueler_for_drone(mooring_table, drone)
+    local group_key = get_refueler_group_key(mooring_table, drone)
+
+    if group_key == false then
+        send_alert(drone, "signal-fuel", "cargo-drone-alerts.no-refueler-for-channel")
+
+        return nil
+    end
+
+    return get_closest_valid_refueler(mooring_table, drone, group_key)
+end
+
+-- If the channel of the drone or of the refueler changed while the drone was on its way,
+-- the refueler may no longer fit (a drone that is already docked finishes refueling).
+local function refueler_still_fits(drone, refueler)
+    local mooring_surface_buffer = storage.mooring_controller.surfaces[drone.surface.index]
+
+    if not mooring_surface_buffer then
+        return true
+    end
+
+    local group_key = get_refueler_group_key(mooring_surface_buffer[mh.mooring_types.refueler] or {}, drone)
+
+    if group_key == nil then
+        return true
+    end
+
+    return group_key ~= false and mh.get_channel_key(refueler) == group_key
 end
 
 local function complete_task(drone, task_id)
@@ -409,7 +477,7 @@ local function check_refuel(drone, state)
         return false
     end
 
-    local refueler = get_closest_valid_refueler(mooring_surface_buffer[mh.mooring_types.refueler], drone)
+    local refueler = get_refueler_for_drone(mooring_surface_buffer[mh.mooring_types.refueler] or {}, drone)
 
     if not refueler then
         return false
@@ -519,6 +587,7 @@ local function perform_task_cargo(drone, state, task, game_tick)
         end
     elseif inventory.is_empty() then
         rc.flag_for_cooldown(task.requester_unit_number)
+        ep.set_entity_property(drone, "cargo_channel", nil)
 
         return true
     end
@@ -582,6 +651,18 @@ local function perform_task_refuel(drone, state, task, game_tick)
         storage.invalid_entity_detected = true
 
         return true
+    end
+
+    if ep.get_entity_property(drone, "docked_mooring") ~= refueler then
+        local last_check = ep.get_entity_property(drone, "refueler_channel_check_tick")
+
+        if not last_check or game_tick >= last_check + 60 then
+            ep.set_entity_property(drone, "refueler_channel_check_tick", game_tick)
+
+            if not refueler_still_fits(drone, refueler) then
+                return true
+            end
+        end
     end
 
     drone_goto_and_dock_with_mooring(drone, state, refueler)

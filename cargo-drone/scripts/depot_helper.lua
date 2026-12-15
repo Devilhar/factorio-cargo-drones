@@ -33,8 +33,16 @@ local function clean_settings(depot)
     while cb.sections_count < 6 do
         cb.add_section()
     end
-    while cb.sections_count > 6 do
-        cb.remove_section(7)
+    -- Section 7 holds the depot channel; keep it when copying settings
+    while cb.sections_count > 7 do
+        cb.remove_section(8)
+    end
+
+    if cb.sections_count == 7 then
+        local channel_section = cb.get_section(7)
+
+        channel_section.active = false
+        channel_section.group = ""
     end
 
     th.clean_settings(depot)

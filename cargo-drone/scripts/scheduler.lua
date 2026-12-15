@@ -10,8 +10,12 @@ local rc        = require("requester_cooldown")
 local dt        = require("drone_tasks")
 local dc        = require("drone_controller")
 local ir	    = require("item_requests")
+local dch       = require("drone_channel")
+local ep        = require("entity_property")
 
 local mooring_scan_interval = 300
+-- Minimum ticks between two depot changes of the same drone caused by a channel change.
+local depot_channel_move_cooldown = 300
 
 local reset_state = {}
 -- These values can't change
@@ -46,12 +50,13 @@ local function try_create_and_get_surface_buffer(surface_index)
     return storage.scheduler.surface_buffer[surface_index]
 end
 
-local function get_closest_drone_to_mooring(drones, mooring)
+-- channel: channel of the request; only drones with no channel or with that same channel count
+local function get_closest_drone_to_mooring(drones, mooring, channel)
     local closest_index = nil
     local closest_distance = constants.max_distance
 
     for i, drone in ipairs(drones) do
-        if drone.valid then
+        if drone.valid and dch.serves(drone, channel) then
             local distance = util.distance(drone.position, mooring.position)
 
             if distance < closest_distance then
@@ -296,7 +301,7 @@ local function process_next_item_request(heuristic_target_count_cost)
         return storage.scheduler.key_surface == nil
     end
 
-    local _, item_request = sf.call(surface_buffer.frame_buffer, ir.get_next_item_request, surface_buffer, heuristic_target_count_cost)
+    local _, item_request = sf.call(surface_buffer.frame_buffer, ir.get_next_item_request, surface_buffer, heuristic_target_count_cost, drones)
 
     if sf.status ~= sf.complete then
         return false
@@ -308,7 +313,7 @@ local function process_next_item_request(heuristic_target_count_cost)
         return storage.scheduler.key_surface == nil
     end
 
-    local closest_index = get_closest_drone_to_mooring(drones, item_request.provider)
+    local closest_index = get_closest_drone_to_mooring(drones, item_request.provider, item_request.channel)
 
     if closest_index == nil then
         storage.scheduler.key_surface = next(storage.scheduler.idling_cargo_drones_empty, storage.scheduler.key_surface)
@@ -347,13 +352,75 @@ local function assign_depot_task()
         return false
     end
 
-    if dt.get_current_drone_task_id(drone) ~= nil then
+    local current_task_id = dt.get_current_drone_task_id(drone)
+    local current_task = current_task_id and dt.get(current_task_id)
+
+    if current_task_id ~= nil and (current_task == nil or current_task.type ~= dt.task_types.depot) then
         return false
     end
 
     local depots = deh.get_depots(drone.surface.index)
 
-    if depots == nil then
+    if depots == nil and current_task == nil then
+        return false
+    end
+
+    depots = depots or {}
+
+    -- Depot channels, same rules as refuelers:
+    -- 1. A drone parks at depots on its own channel (a drone with no channel, at depots with no channel).
+    -- 2. If there is no depot of its channel, a drone with a channel uses depots with no channel.
+    -- 3. A drone with no channel uses any depot when there is none without a channel, as before.
+    -- 4. A drone with a channel never parks at a depot of another channel; if there is none, it stays where it is.
+    local drone_key = dch.get_key(drone)
+    local depot_key = nil
+
+    local function exists_depot_with(key)
+        for _, depot in pairs(depots) do
+            if depot.valid and mh.get_channel_key(depot) == key then
+                return true
+            end
+        end
+
+        return false
+    end
+
+    local no_depot_for_drone = false
+
+    if exists_depot_with(drone_key) then
+        depot_key = drone_key
+    elseif drone_key ~= "" then
+        if exists_depot_with("") then
+            depot_key = ""
+        else
+            no_depot_for_drone = true
+        end
+    end
+
+    -- A drone that is already parked stays while its depot is still in its group.
+    -- If the channel of the drone or of the depot changed and no longer matches, it leaves that depot and goes
+    -- to the right one (or stays idle where it is if its group has none).
+    if current_task ~= nil then
+        local current_depot = ep.get_managed_entity(current_task.depot_unit_number)
+
+        if current_depot and current_depot.valid and not no_depot_for_drone
+            and (depot_key == nil or mh.get_channel_key(current_depot) == depot_key) then
+            return false
+        end
+
+        -- So a channel that the circuit changes often can't make it bounce between depots.
+        local last_move_tick = ep.get_entity_property(drone, "depot_channel_move_tick")
+
+        if last_move_tick and game.tick < last_move_tick + depot_channel_move_cooldown then
+            return false
+        end
+
+        ep.set_entity_property(drone, "depot_channel_move_tick", game.tick)
+        dt.destroy(current_task_id)
+        dc.interrupt_drone(drone)
+    end
+
+    if no_depot_for_drone then
         return false
     end
 
@@ -371,7 +438,7 @@ local function assign_depot_task()
             goto continue
         end
 
-        if not th.is_at_drone_limit(depot) then
+        if (depot_key == nil or mh.get_channel_key(depot) == depot_key) and not th.is_at_drone_limit(depot) then
             local priority = th.get_priority(depot)
 
             if priority >= highest_priority then

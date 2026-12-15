@@ -35,6 +35,31 @@ For Signals:
 
 Note that drones already tasked with going to a mooring will not change target if there's a new mooring with higher priority.
 
+### Channel
+Provider and Requester moorings can be split into separate logistic channels, so that several independent networks can share the same surface without mixing items.
+
+A channel works like a radio frequency: it is a **signal plus a value**. In the mooring window, pick any signal in the **Channel** row and write a number in the box next to it (the cursor jumps there right after picking the signal), for example [virtual-signal=signal-A] `3`. There is no limit on how many channels you can have.
+
+A drone only picks up from a Provider for a Requester when both moorings are on exactly the same channel: same signal and same value. `A 3` and `A 4` are different channels, and so are `A 3` and `B 3`.
+
+Moorings with no signal selected are on the default channel, so existing setups keep working as before until you assign channels.
+
+For Signals:
+- Enable **Channel value from circuit** in the circuit settings to take the value from the circuit network: while the channel signal you picked arrives with a value other than 0, that value is used; otherwise the value written in the mooring window is used. The signal itself is always chosen in the mooring window
+- Virtual signals are recommended for channels, since item signals sent to a mooring are also read as provided or requested items
+
+Drones that are idle with leftover cargo only deliver it to Requesters on the channel the cargo was loaded from.
+
+### Drone channel (route affinity)
+Each drone can also have its own channel, to keep a group of drones on one route. Open the drone and use the **Channel** row in the panel next to its window: pick a signal and write a value, the same way as on moorings.
+
+- A drone with a channel only takes deliveries between a Provider and a Requester on exactly that channel. It ignores moorings on other channels and moorings with no channel.
+- A drone with no signal selected takes any delivery, as before, so existing drones keep working until you assign channels.
+- Idle drones with leftover cargo only go to Requesters on their own channel.
+- A delivery that no idle drone can take is skipped, so it does not hold up deliveries on other channels.
+- The channel is kept while the drone exists; a drone that is picked up and placed again starts with no channel.
+- Other mods can read and set it through the remote interface `cargo-drone-channels` (`set_drone_channel(drone, signal_id, value)`, `get_drone_channel(drone)`, `get_drone_channel_key(drone)`).
+
 ### Inventory targeting
 You can set which inventory each tile of the mooring should target. This is primarily intended for removing burnt results, but can be used to add or remove fuel or burnt results from drones at any mooring.
 
@@ -67,6 +92,13 @@ Refueler moorings is where drones will head to when they run low on fuel. Once t
 
 If the docked drone has any burnt results in it, it will also wait for those items to be removed before leaving. This is only relevant if burnt results has been enabled in the mod settings.
 
+A Refueler can also have a **Channel** (signal plus value), set in its window like on Providers and Requesters, to keep each fleet refueling in its own zone:
+
+- A drone refuels at Refuelers on its own channel, even when another Refueler is closer. A drone with no channel refuels at Refuelers with no channel.
+- If there is no Refueler of its channel on the surface, a drone with a channel uses Refuelers with no channel. A drone with no channel uses any Refueler when there is none without a channel.
+- A drone with a channel never uses a Refueler of another channel. If it needs fuel and has nowhere to go, an alert is shown.
+- If Refuelers of its group exist but are all at their drone limit, the drone waits for one to free up, as before.
+
 ## <img src="https://raw.githubusercontent.com/Devilhar/factorio-cargo-drones/refs/heads/main/images/depot-icon.png" width="32"> Depot
 
 Depots act as a gathering point for drones with no task. This can be used to reduce delivery times since drones closest to the Provider will be preferred when assigning tasks.
@@ -96,6 +128,15 @@ For Signals:
 - The value will be clamped between 0 and 255
 
 Note that drones already tasked with going to a depot will not change target if there's a new depot with higher priority.
+
+### Channel
+A Depot can also have a **Channel** (signal plus value), set in its window like on moorings, so each fleet waits inside its own zone:
+
+- An idle drone parks at Depots on its own channel. A drone with no channel parks at Depots with no channel.
+- If there is no Depot of its channel on the surface, a drone with a channel uses Depots with no channel; if there is none either, it stays where it is. A drone with no channel uses any Depot when there is none without a channel.
+- A drone with a channel never parks at a Depot of another channel.
+- If you change the channel of a Depot or of a drone, parked drones whose Depot no longer matches leave it and go to the Depot they belong to (if there is none, they stay idle where they are). A drone moves at most once every 5 seconds for this, so a channel driven by the circuit network cannot make it bounce.
+- A drone on its way to a Refueler that stops matching its channel changes course; a docked drone finishes refueling first.
 
 ## <img src="https://raw.githubusercontent.com/Devilhar/factorio-cargo-drones/refs/heads/main/images/deployer-icon.png" width="32"> Deployer
 
