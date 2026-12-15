@@ -61,6 +61,11 @@ This can be used to stop multiple drones being assigned tasks to pickup single i
 |Fuzzy |Sets the minimum to either a stack or the exact amount requested, whichever is smaller|
 |Full  |Sets the minimum to a drone's inventory capacity. Note that requests are not rounded up, no request will be made until there's a request big enough to fill up a drone's inventory.|
 
+### Stuck inserters
+When a drone undocks, inserters that are still swinging an item towards it would keep that item in their hand. If the next drone carried a different cargo, the inserter could never drop it and the mooring was blocked.
+
+When a drone undocks, items still held by inserters dropping into the mooring are returned to the chest they were taken from (or, if that is not possible, finished into the departing drone). Inserters already stuck in older saves are released when the next drone docks. This can be turned off with the map setting *Release inserters stuck at moorings*.
+
 ## <img src="https://raw.githubusercontent.com/Devilhar/factorio-cargo-drones/refs/heads/main/images/refueler-mooring-icon.png" width="32"> Refueler mooring
 
 Refueler moorings is where drones will head to when they run low on fuel. Once the drone is fully fueled, it will return to whatever it was doing.

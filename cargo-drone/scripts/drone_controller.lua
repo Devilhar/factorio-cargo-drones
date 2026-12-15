@@ -10,6 +10,105 @@ local rc        = require("requester_cooldown")
 
 local callback_drone_count_changed = function (_surface_index) end
 
+---------- Release items held by inserters ----------
+-- When a drone undocks, inserters that were about to drop into the mooring keep the item in
+-- their hand. If the next drone has a different filter, that inserter can never drop it and the
+-- mooring stays blocked. On undock we hand those items back.
+
+-- Search reach around the mooring (covers long inserters and those from common mods)
+local inserter_search_reach = 6
+
+local returnable_container_types = {
+    ["container"]           = true,
+    ["logistic-container"]  = true,
+    ["linked-container"]    = true,
+    ["infinity-container"]  = true,
+}
+
+local function take_from_hand(held_stack, inventory)
+    if not inventory then
+        return false
+    end
+
+    local inserted = inventory.insert(held_stack)
+
+    if inserted <= 0 then
+        return false
+    end
+
+    if inserted >= held_stack.count then
+        held_stack.clear()
+
+        return true
+    end
+
+    held_stack.count = held_stack.count - inserted
+
+    return false
+end
+
+-- only_rejected = true is used on dock: only release what the arriving drone can't accept
+-- (for example inserters that got stuck in saves made before this fix).
+local function release_held_items(mooring, drone, proxy_containers, only_rejected)
+    if not settings.global["cargo-drone-release-inserter-hands"].value then
+        return
+    end
+
+    if not mooring.valid or not proxy_containers then
+        return
+    end
+
+    local proxy_lookup = {}
+
+    for _, proxy_container in ipairs(proxy_containers) do
+        if proxy_container.valid then
+            proxy_lookup[proxy_container.unit_number] = proxy_container
+        end
+    end
+
+    local box = mooring.bounding_box
+    local inserters = mooring.surface.find_entities_filtered{
+        area = {
+            { box.left_top.x - inserter_search_reach, box.left_top.y - inserter_search_reach },
+            { box.right_bottom.x + inserter_search_reach, box.right_bottom.y + inserter_search_reach },
+        },
+        type = "inserter",
+    }
+
+    for _, inserter in ipairs(inserters) do
+        local drop_target = inserter.drop_target
+        local proxy_container = drop_target and drop_target.valid and drop_target.unit_number and proxy_lookup[drop_target.unit_number]
+
+        if proxy_container then
+            local held_stack = inserter.held_stack
+
+            local skip = false
+
+            if only_rejected and held_stack and held_stack.valid_for_read and drone and drone.valid then
+                local target_inventory = proxy_container.proxy_target_inventory and drone.get_inventory(proxy_container.proxy_target_inventory)
+
+                skip = target_inventory ~= nil and target_inventory.can_insert(held_stack)
+            end
+
+            if not skip and held_stack and held_stack.valid_for_read then
+                local released = false
+
+                -- 1) Return it to the source chest, so the provider count stays exact
+                local pickup_target = inserter.pickup_target
+
+                if pickup_target and pickup_target.valid and returnable_container_types[pickup_target.type] then
+                    released = take_from_hand(held_stack, pickup_target.get_inventory(defines.inventory.chest))
+                end
+
+                -- 2) If that fails (belt, machine, full chest), finish the swing into the drone
+                if not released and not only_rejected and drone and drone.valid and proxy_container.proxy_target_inventory then
+                    released = take_from_hand(held_stack, drone.get_inventory(proxy_container.proxy_target_inventory))
+                end
+            end
+        end
+    end
+end
+
 -- Shamelessly stolen from AAI Programmable Vehicles, because I couldn't be bothered doing it myself
 -- Begin steal mode
 local function vector_to_orientation_xy(x, y)
@@ -796,6 +895,8 @@ local function tick_drone(drone, game_tick)
                 end
             end
 
+            release_held_items(old_docked_mooring, drone, proxy_containers)
+
             mh.set_docked_drone(old_docked_mooring, nil)
             mh.unset_request_reader(old_docked_mooring)
         end
@@ -811,6 +912,8 @@ local function tick_drone(drone, game_tick)
         for _, proxy_container in ipairs(proxy_containers) do
             proxy_container.proxy_target_entity = drone
         end
+
+        release_held_items(state.docked_mooring, drone, proxy_containers, true)
         ep.set_entity_property(drone, "docked_mooring", state.docked_mooring)
         ep.set_entity_property(drone, "docked_game_tick", game_tick)
         mh.set_docked_drone(state.docked_mooring, drone)
@@ -940,6 +1043,8 @@ function drone_controller.destroyed(drone)
         for _, proxy_container in ipairs(proxy_containers) do
             proxy_container.proxy_target_entity = nil
         end
+
+        release_held_items(old_docked_mooring, nil, proxy_containers)
 
         mh.set_docked_drone(old_docked_mooring, nil)
     end
