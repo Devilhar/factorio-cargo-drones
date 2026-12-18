@@ -161,15 +161,12 @@ local function retry_pending_returns()
     end
 end
 
--- only_rejected = true is used on dock: only release what the arriving drone can't accept
--- (for example inserters that got stuck in saves made before this fix).
-local function release_held_items(mooring, drone, proxy_containers, only_rejected)
-    if not settings.global["cargo-drone-release-inserter-hands"].value then
-        return
-    end
+-- Inserters around the mooring that drop into one of its proxy containers
+local function mooring_inserters(mooring, proxy_containers)
+    local result = {}
 
     if not mooring.valid or not proxy_containers then
-        return
+        return result
     end
 
     local proxy_lookup = {}
@@ -194,34 +191,53 @@ local function release_held_items(mooring, drone, proxy_containers, only_rejecte
         local proxy_container = drop_target and drop_target.valid and drop_target.unit_number and proxy_lookup[drop_target.unit_number]
 
         if proxy_container then
-            local held_stack = inserter.held_stack
+            table.insert(result, { inserter = inserter, proxy_container = proxy_container })
+        end
+    end
 
-            local skip = false
+    return result
+end
 
-            if only_rejected and held_stack and held_stack.valid_for_read and drone and drone.valid then
-                local target_inventory = proxy_container.proxy_target_inventory and drone.get_inventory(proxy_container.proxy_target_inventory)
+-- only_rejected = true is used on dock: only release what the arriving drone can't accept
+-- (for example inserters that got stuck in saves made before this fix).
+local function release_held_items(mooring, drone, proxy_containers, only_rejected)
+    if not settings.global["cargo-drone-release-inserter-hands"].value then
+        return
+    end
 
-                skip = target_inventory ~= nil and target_inventory.can_insert(held_stack)
+    if not mooring.valid or not proxy_containers then
+        return
+    end
+
+    for _, pair in ipairs(mooring_inserters(mooring, proxy_containers)) do
+        local inserter, proxy_container = pair.inserter, pair.proxy_container
+        local held_stack = inserter.held_stack
+
+        local skip = false
+
+        if only_rejected and held_stack and held_stack.valid_for_read and drone and drone.valid then
+            local target_inventory = proxy_container.proxy_target_inventory and drone.get_inventory(proxy_container.proxy_target_inventory)
+
+            skip = target_inventory ~= nil and target_inventory.can_insert(held_stack)
+        end
+
+        if not skip and held_stack and held_stack.valid_for_read then
+            local released = false
+
+            -- 1) Return it to its source (chest or machine output), so the provider count stays exact
+            local pickup_target = inserter.pickup_target
+
+            released = take_from_hand(held_stack, source_inventory(pickup_target))
+
+            -- 2) If that fails (full chest or output, belt), finish the swing into the drone
+            if not released and not only_rejected and drone and drone.valid and proxy_container.proxy_target_inventory then
+                released = take_from_hand(held_stack, drone.get_inventory(proxy_container.proxy_target_inventory))
             end
 
-            if not skip and held_stack and held_stack.valid_for_read then
-                local released = false
-
-                -- 1) Return it to its source (chest or machine output), so the provider count stays exact
-                local pickup_target = inserter.pickup_target
-
-                released = take_from_hand(held_stack, source_inventory(pickup_target))
-
-                -- 2) If that fails (full chest or output, belt), finish the swing into the drone
-                if not released and not only_rejected and drone and drone.valid and proxy_container.proxy_target_inventory then
-                    released = take_from_hand(held_stack, drone.get_inventory(proxy_container.proxy_target_inventory))
-                end
-
-                -- 3) If the drone has no room either, set it aside and return it once there is room,
-                --    so the inserter's hand is never left full in front of the next drone.
-                if not released then
-                    park_held_items(inserter, held_stack, pickup_target)
-                end
+            -- 3) If the drone has no room either, set it aside and return it once there is room,
+            --    so the inserter's hand is never left full in front of the next drone.
+            if not released then
+                park_held_items(inserter, held_stack, pickup_target)
             end
         end
     end
@@ -294,6 +310,160 @@ local function release_docked_rejected()
             docked[unit_number] = nil
         end
     end
+end
+
+---------- Docked drones: one item at a time when the drone is almost full ----------
+-- Taking from a chest, an inserter fills its hand even when the drone only has room for one or two,
+-- and the rest stays in its hand. While a requested item is close to full, inserters dropping into
+-- the mooring carry one item at a time, so they never take more than fits. Their hand size is
+-- restored as soon as the drone has room again, undocks or the setting is turned off.
+
+local hand_limit_interval = 10
+
+local function hand_size(inserter)
+    local override = inserter.inserter_stack_size_override
+
+    if override and override > 0 then
+        return override
+    end
+
+    local force = inserter.force
+
+    return 1 + math.max(force.inserter_stack_size_bonus, force.bulk_inserter_capacity_bonus)
+end
+
+-- Items the drone requests (its slot filters) that still have room, but less than the margin
+local function nearly_full_items(inventory, margin)
+    local items = {}
+    local seen = {}
+
+    for slot_index = 1, #inventory do
+        local filter = inventory.get_filter(slot_index)
+        local name = filter and filter.name
+
+        if name and name ~= "red-wire" then
+            local quality = filter.quality or "normal"
+            local key = name .. "/" .. quality
+
+            if not seen[key] then
+                seen[key] = true
+
+                local room = inventory.get_insertable_count({ name = name, quality = quality })
+
+                if room > 0 and room < margin then
+                    table.insert(items, { name = name, quality = quality })
+                end
+            end
+        end
+    end
+
+    return items
+end
+
+-- Can any of these items come from where the inserter picks up? If unknown, assume yes.
+local function source_may_have(pickup_target, items)
+    if not (pickup_target and pickup_target.valid) then
+        return true
+    end
+
+    local inventory = source_inventory(pickup_target)
+
+    if inventory then
+        for _, item in ipairs(items) do
+            if inventory.get_item_count(item) > 0 then
+                return true
+            end
+        end
+
+        return false
+    end
+
+    if pickup_target.type == "transport-belt" or pickup_target.type == "underground-belt" or pickup_target.type == "splitter" then
+        for line_index = 1, pickup_target.get_max_transport_line_index() do
+            for _, content in ipairs(pickup_target.get_transport_line(line_index).get_contents()) do
+                for _, item in ipairs(items) do
+                    if content.name == item.name and (content.quality or "normal") == item.quality then
+                        return true
+                    end
+                end
+            end
+        end
+
+        return false
+    end
+
+    return true
+end
+
+local function limit_docked_hands(game_tick)
+    if not storage.drone_controller then
+        return
+    end
+
+    local capped = storage.drone_controller.capped_hands or {}
+    local docked = storage.drone_controller.docked_drones
+    local keep = {}
+
+    if docked and settings.global["cargo-drone-release-inserter-hands"].value then
+        for _, entry in pairs(docked) do
+            local drone, mooring = entry.drone, entry.mooring
+
+            if drone.valid and mooring.valid and ep.get_entity_property(drone, "docked_mooring") == mooring then
+                if not entry.inserters or game_tick % pending_retry_interval == 0 then
+                    entry.inserters = mooring_inserters(mooring, ep.get_entity_property(mooring, "proxy_containers"))
+                end
+
+                local total = 0
+
+                for _, pair in ipairs(entry.inserters) do
+                    if pair.inserter.valid then
+                        local capped_entry = capped[pair.inserter.unit_number]
+
+                        total = total + (capped_entry and capped_entry.hand or hand_size(pair.inserter))
+                    end
+                end
+
+                for _, pair in ipairs(entry.inserters) do
+                    local inserter, proxy_container = pair.inserter, pair.proxy_container
+
+                    if inserter.valid and proxy_container.valid and proxy_container.proxy_target_inventory then
+                        local inventory = drone.get_inventory(proxy_container.proxy_target_inventory)
+                        -- Margin: what all inserters can bring in one swing (each makes at most one swing
+                        -- between two checks)
+                        local items = inventory and nearly_full_items(inventory, total) or {}
+
+                        if #items > 0 and source_may_have(inserter.pickup_target, items) then
+                            local unit_number = inserter.unit_number
+
+                            if not capped[unit_number] then
+                                capped[unit_number] = {
+                                    inserter = inserter,
+                                    original = inserter.inserter_stack_size_override,
+                                    hand = hand_size(inserter),
+                                }
+                                inserter.inserter_stack_size_override = 1
+                            end
+
+                            keep[unit_number] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for unit_number, capped_entry in pairs(capped) do
+        if not keep[unit_number] then
+            -- Only if the limit set by the mod is still there (a player or a circuit may have changed it)
+            if capped_entry.inserter.valid and capped_entry.inserter.inserter_stack_size_override == 1 then
+                capped_entry.inserter.inserter_stack_size_override = capped_entry.original
+            end
+
+            capped[unit_number] = nil
+        end
+    end
+
+    storage.drone_controller.capped_hands = capped
 end
 
 -- Shamelessly stolen from AAI Programmable Vehicles, because I couldn't be bothered doing it myself
@@ -1257,6 +1427,10 @@ function drone_controller.tick(game_tick)
     if game_tick % pending_retry_interval == 0 then
         retry_pending_returns()
         release_docked_rejected()
+    end
+
+    if game_tick % hand_limit_interval == 0 then
+        limit_docked_hands(game_tick)
     end
 
     -- Declaring variables early *appears* to have a minor performance benefit.
