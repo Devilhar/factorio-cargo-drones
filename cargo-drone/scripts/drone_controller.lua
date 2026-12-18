@@ -25,6 +25,24 @@ local returnable_container_types = {
     ["infinity-container"]  = true,
 }
 
+-- Inventory the inserter's pickup can go back to: a chest, a cargo wagon or the output of a
+-- machine (assembler, furnace, etc.). A belt or the ground has no inventory.
+local function source_inventory(pickup_target)
+    if not (pickup_target and pickup_target.valid) then
+        return nil
+    end
+
+    if returnable_container_types[pickup_target.type] then
+        return pickup_target.get_inventory(defines.inventory.chest)
+    end
+
+    if pickup_target.type == "cargo-wagon" then
+        return pickup_target.get_inventory(defines.inventory.cargo_wagon)
+    end
+
+    return pickup_target.get_output_inventory()
+end
+
 local function take_from_hand(held_stack, inventory)
     if not inventory then
         return false
@@ -45,6 +63,102 @@ local function take_from_hand(held_stack, inventory)
     held_stack.count = held_stack.count - inserted
 
     return false
+end
+
+---------- Items set aside until they can go back to their source ----------
+-- Every 60 ticks we try to return them; if the source is gone, or after 5 minutes without room,
+-- they are spilled where the inserter picked them up (onto the belt if there is one).
+
+local pending_retry_interval = 60
+local pending_max_attempts = 300
+
+local function pending_returns()
+    storage.drone_controller = storage.drone_controller or {}
+
+    local pending = storage.drone_controller.pending_returns
+
+    if not pending then
+        pending = {}
+        storage.drone_controller.pending_returns = pending
+    end
+
+    return pending
+end
+
+local function spill_stack(surface, position, stack)
+    if surface and surface.valid then
+        surface.spill_item_stack{ position = position, stack = stack, allow_belts = true }
+    end
+
+    stack.clear()
+end
+
+local function park_held_items(inserter, held_stack, pickup_target)
+    local surface = inserter.surface
+    local position = inserter.pickup_position
+
+    -- No source inventory (belt, ground): put it back where it was picked up
+    if not source_inventory(pickup_target) then
+        spill_stack(surface, position, held_stack)
+
+        return
+    end
+
+    local buffer = game.create_inventory(1)
+
+    if not buffer[1].transfer_stack(held_stack) then
+        buffer.destroy()
+        spill_stack(surface, position, held_stack)
+
+        return
+    end
+
+    table.insert(pending_returns(), {
+        buffer   = buffer,
+        source   = pickup_target,
+        surface  = surface,
+        position = position,
+        attempts = 0,
+    })
+end
+
+local function retry_pending_returns()
+    local pending = storage.drone_controller and storage.drone_controller.pending_returns
+
+    if not pending or #pending == 0 then
+        return
+    end
+
+    for i = #pending, 1, -1 do
+        local entry = pending[i]
+        local buffer = entry.buffer
+        local done = true
+
+        if buffer and buffer.valid and not buffer.is_empty() then
+            local stack = buffer[1]
+            local inventory = source_inventory(entry.source)
+
+            entry.attempts = entry.attempts + 1
+
+            if inventory then
+                take_from_hand(stack, inventory)
+            end
+
+            if stack.valid_for_read and (not inventory or entry.attempts >= pending_max_attempts) then
+                spill_stack(entry.surface, entry.position, stack)
+            end
+
+            done = not stack.valid_for_read
+        end
+
+        if done then
+            if buffer and buffer.valid then
+                buffer.destroy()
+            end
+
+            table.remove(pending, i)
+        end
+    end
 end
 
 -- only_rejected = true is used on dock: only release what the arriving drone can't accept
@@ -93,16 +207,20 @@ local function release_held_items(mooring, drone, proxy_containers, only_rejecte
             if not skip and held_stack and held_stack.valid_for_read then
                 local released = false
 
-                -- 1) Return it to the source chest, so the provider count stays exact
+                -- 1) Return it to its source (chest or machine output), so the provider count stays exact
                 local pickup_target = inserter.pickup_target
 
-                if pickup_target and pickup_target.valid and returnable_container_types[pickup_target.type] then
-                    released = take_from_hand(held_stack, pickup_target.get_inventory(defines.inventory.chest))
-                end
+                released = take_from_hand(held_stack, source_inventory(pickup_target))
 
-                -- 2) If that fails (belt, machine, full chest), finish the swing into the drone
+                -- 2) If that fails (full chest or output, belt), finish the swing into the drone
                 if not released and not only_rejected and drone and drone.valid and proxy_container.proxy_target_inventory then
                     released = take_from_hand(held_stack, drone.get_inventory(proxy_container.proxy_target_inventory))
+                end
+
+                -- 3) If the drone has no room either, set it aside and return it once there is room,
+                --    so the inserter's hand is never left full in front of the next drone.
+                if not released then
+                    park_held_items(inserter, held_stack, pickup_target)
                 end
             end
         end
@@ -1065,6 +1183,10 @@ local tick_change_buffer = {}
 local tick_change_buffer_size = 0
 
 function drone_controller.tick(game_tick)
+    if game_tick % pending_retry_interval == 0 then
+        retry_pending_returns()
+    end
+
     -- Declaring variables early *appears* to have a minor performance benefit.
     local tick_delay = nil
     local expected_buffer_size = 0
