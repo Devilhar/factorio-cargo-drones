@@ -1,5 +1,5 @@
   Bugfixes:
-    - Fixed inserters getting stuck holding an item when a drone undocks. Held items are now returned to where they came from (a chest, a machine output or a belt) or finished into the departing drone. If neither has room, they are set aside and returned as soon as there is room. Inserters already stuck in old saves are released when the next drone docks. Can be turned off in the map settings.
+    - Fixed inserters getting stuck holding an item when a drone undocks. Held items are now returned to where they came from (a chest, a machine output or a belt) or finished into the departing drone. If neither has room, they are set aside and returned as soon as there is room. While a drone is docked, held items it can no longer take (for example because its slot is already full) are returned too, so the inserter can load the rest of the order. Inserters already stuck in old saves are released when the next drone docks. Can be turned off in the map settings.
 ---------------------------------------------------------------------------------------------------
 Version: 1.18.3
 Date: 12. 11. 2026
